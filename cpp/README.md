@@ -89,9 +89,17 @@ Not stored in the repo; place them under `cpp/third_party/`. Versions are pinned
 ```bash
 cd cpp/third_party
 
-# ONNX Runtime 1.27.0 (Windows: onnxruntime-win-x64-1.27.0.zip into the same place)
-curl -fsSL -O https://github.com/microsoft/onnxruntime/releases/download/v1.27.0/onnxruntime-linux-x64-1.27.0.tgz
-tar xzf onnxruntime-linux-x64-1.27.0.tgz && mv onnxruntime-linux-x64-1.27.0 onnxruntime && rm onnxruntime-linux-x64-1.27.0.tgz
+# ONNX Runtime 1.27.0. The GitHub repository (microsoft/onnxruntime) has been returning
+# 404 since 2026-11-17, so take the NuGet package instead: it carries the headers and the
+# native libraries for every OS. Layout below matches what CMakeLists.txt expects
+# (onnxruntime/include, onnxruntime/lib). On Windows copy runtimes/win-x64/native/*.dll and *.lib.
+curl -fsSL -o onnxruntime.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.27.0/microsoft.ml.onnxruntime.1.27.0.nupkg
+mkdir ort-nupkg && unzip -q onnxruntime.nupkg -d ort-nupkg
+mkdir -p onnxruntime/include onnxruntime/lib
+cp ort-nupkg/build/native/include/*.h onnxruntime/include/
+cp ort-nupkg/runtimes/linux-x64/native/libonnxruntime*.so onnxruntime/lib/
+ln -s libonnxruntime.so onnxruntime/lib/libonnxruntime.so.1   # SONAME
+rm -r ort-nupkg onnxruntime.nupkg
 
 # nlohmann/json (single header)
 curl -fsSL -o json.hpp https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp

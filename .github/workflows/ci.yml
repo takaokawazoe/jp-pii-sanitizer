@@ -45,8 +45,16 @@ jobs:
           set -euxo pipefail
           mkdir -p cpp/third_party
           cd cpp/third_party
-          curl -fsSL -O https://github.com/microsoft/onnxruntime/releases/download/v1.27.0/onnxruntime-linux-x64-1.27.0.tgz
-          tar xzf onnxruntime-linux-x64-1.27.0.tgz && mv onnxruntime-linux-x64-1.27.0 onnxruntime
+          # onnxruntime は GitHub のリポジトリごと消えた（2026-11-17 以降 404）ので NuGet から取る。
+          # nupkg にヘッダ（build/native/include）と各 OS の native ライブラリが入っている。
+          # SONAME は libonnxruntime.so.1 なので rpath 用にその名前のリンクを置く
+          curl -fsSL -o onnxruntime.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.27.0/microsoft.ml.onnxruntime.1.27.0.nupkg
+          mkdir ort-nupkg && unzip -q onnxruntime.nupkg -d ort-nupkg
+          mkdir -p onnxruntime/include onnxruntime/lib
+          cp ort-nupkg/build/native/include/*.h onnxruntime/include/
+          cp ort-nupkg/runtimes/linux-x64/native/libonnxruntime*.so onnxruntime/lib/
+          cp ort-nupkg/LICENSE ort-nupkg/ThirdPartyNotices.txt onnxruntime/
+          ln -s libonnxruntime.so onnxruntime/lib/libonnxruntime.so.1
           curl -fsSL -o json.hpp https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
           curl -fsSL -O https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz
           tar xzf pcre2-10.44.tar.gz && mv pcre2-10.44 pcre2
@@ -194,8 +202,14 @@ jobs:
           $ProgressPreference = 'SilentlyContinue'
           New-Item -ItemType Directory -Force cpp/third_party | Out-Null
           Set-Location cpp/third_party
-          curl.exe -fsSL -O https://github.com/microsoft/onnxruntime/releases/download/v1.27.0/onnxruntime-win-x64-1.27.0.zip
-          Expand-Archive onnxruntime-win-x64-1.27.0.zip -DestinationPath . ; Rename-Item onnxruntime-win-x64-1.27.0 onnxruntime
+          # onnxruntime は GitHub のリポジトリごと消えた（2026-11-17 以降 404）ので NuGet から取る（Linux ジョブと同じ）。
+          # Expand-Archive は拡張子 .zip しか受けないので名前を変えて展開する
+          curl.exe -fsSL -o onnxruntime.nupkg.zip https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.27.0/microsoft.ml.onnxruntime.1.27.0.nupkg
+          Expand-Archive onnxruntime.nupkg.zip -DestinationPath ort-nupkg
+          New-Item -ItemType Directory -Force onnxruntime/include, onnxruntime/lib | Out-Null
+          Copy-Item ort-nupkg/build/native/include/*.h onnxruntime/include/
+          Copy-Item ort-nupkg/runtimes/win-x64/native/onnxruntime*.dll, ort-nupkg/runtimes/win-x64/native/onnxruntime*.lib onnxruntime/lib/
+          Copy-Item ort-nupkg/LICENSE, ort-nupkg/ThirdPartyNotices.txt onnxruntime/
           curl.exe -fsSL -o json.hpp https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
           curl.exe -fsSL -O https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz
           tar xzf pcre2-10.44.tar.gz ; Rename-Item pcre2-10.44 pcre2
