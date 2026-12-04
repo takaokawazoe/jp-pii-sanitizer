@@ -25,7 +25,9 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 # システムライブラリも pthread/dl/m（Linux）と Win32 群（Windows）で異なる。
 if(WIN32)
   set(ORT_LIB    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib)
-  set(SYS_LIBS   ws2_32 bcrypt advapi32 userenv ntdll)  # Rust std(windows-msvc) が要求する native libs
+  # Rust std(windows-msvc) が要求する native libs。synchronization は std の Mutex/Condvar が
+  # WaitOnAddress / WakeByAddress* を使うようになってから必要（CI の Rust 更新で LNK2019 が出た）
+  set(SYS_LIBS   ws2_32 bcrypt advapi32 userenv ntdll synchronization)
 else()
   set(ORT_LIB    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime/lib/libonnxruntime.so)
   set(SYS_LIBS   pthread dl m)
