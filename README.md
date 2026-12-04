@@ -33,6 +33,9 @@ NER model (ONNX) plus rule-based recognizers.
    including full-width digits, parenthesised and space-separated forms, and `+81`.
 3. **Confirm** (opt-out): everything is masked by default; you only *uncheck*
    what should stay, and can *manually add* anything the detector missed.
+   To mask only a few items, use the bulk **外す** (uncheck all, or one kind such as
+   人名) and tick back just the ones to mask; the header shows "N candidates (M masked)"
+   and turns red at zero, and the preview refreshes immediately.
    Each candidate shows **how many places it will mask**, and clicking it scrolls the
    preview to that spot — click again for the next one. The number is the mask count,
    not the detection count, so it always agrees with what you see highlighted.
@@ -170,6 +173,9 @@ UI は埋め込みの 1 枚を読むだけで、遷移を全拒否し、CSP を 
    メール・電話・郵便番号は常時自動でマスクします。全角数字、括弧区切り、空白区切り、
    `+81` の国番号付きも対象です。
 3. **確定（opt-out）**: 既定は全マスク。残すものだけ*チェックを外し*、検出漏れは*手動で追記*できます。
+   一部だけ伏せたいときは、一括の **外す**（すべて、または 人名 など種別ごと）で全部外してから
+   伏せる語だけチェックを付け直します。見出しに「N 件（マスク M 件）」が出て 0 件なら赤くなり、
+   プレビューはすぐ更新されます。
    候補ごとに**何箇所マスクするか**が出て、クリックするとプレビューのその箇所へ飛びます
    （続けて押すと次へ）。この数はマスク箇所数で、検知回数ではありません。画面のハイライトと
    必ず一致します。

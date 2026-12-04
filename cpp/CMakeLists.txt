@@ -421,10 +421,17 @@ if(EXISTS ${PCRE2_DIR}/CMakeLists.txt)
       copy_runtime_dll(jp_pii_sanitizer
         ${WV2_DIR}/x64/WebView2Loader.dll ${ORT_DLLS} ${PDFIUM_DLL})
       # UI（index.html）を exe の隣へ配置。実行時に load_ui_html() が読む。
-      add_custom_command(TARGET jp_pii_sanitizer POST_BUILD
+      # POST_BUILD ではなく DEPENDS 付きの custom command にする。POST_BUILD だと exe が最新の
+      # とき（HTML だけ直したとき）にコピーが走らず、古い UI のまま動く・配布される。
+      add_custom_command(
+        OUTPUT ${CMAKE_BINARY_DIR}/index.html
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${CMAKE_CURRENT_SOURCE_DIR}/src/app/index.html $<TARGET_FILE_DIR:jp_pii_sanitizer>
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/app/index.html ${CMAKE_BINARY_DIR}/index.html
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/app/index.html
+        COMMENT "index.html → ${CMAKE_BINARY_DIR}"
         VERBATIM)
+      add_custom_target(jp_pii_sanitizer_ui DEPENDS ${CMAKE_BINARY_DIR}/index.html)
+      add_dependencies(jp_pii_sanitizer jp_pii_sanitizer_ui)
     elseif(WIN32)
       message(STATUS "Aspose または WebView2 SDK が無いため GUI（jp_pii_sanitizer）をスキップします")
     endif()

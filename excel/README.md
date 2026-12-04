@@ -51,6 +51,9 @@ selects every cell that will change → **サニタイズして別ブックに�
 (adding a term by hand, showing the values of kind columns one by one, reset) are folded under
 **詳細**. In the candidate list, one click selects the cells where that term would be masked
 (so you can see the context), a second click on the same row unchecks / rechecks it.
+**すべて外す / すべて付ける** on the list header toggle every listed candidate at once (to mask
+only a few, uncheck all and tick back just those); the header then reads "(N / マスク M)" and
+turns red when M is 0, and the preview is refreshed once after the bulk change.
 
 ### Output
 
@@ -180,6 +183,9 @@ Excel で `.xll` を開く（ファイル → 開く、またはオプション 
 **サニタイズして別ブックに保存…**。たまにしか使わないもの（語の手動追加、列指定の列の値の
 個別表示、リセット）は **詳細** に畳んである。候補一覧は 1 回クリックでその語が伏せられる
 セルをシートで選択（文脈を見る）、同じ行をもう 1 回クリックでチェックを外す／戻す。
+見出し行の **すべて外す／すべて付ける** で一括に切り替えられる（一部だけ伏せたいときは、
+全部外してから伏せる語だけ付け直す）。見出しは「(N / マスク M)」になり、M が 0 なら赤くする。
+一括のあとはプレビューを 1 回だけ取り直す。
 
 ### 出力
 

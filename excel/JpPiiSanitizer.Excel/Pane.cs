@@ -99,6 +99,8 @@ namespace JpPii.Excel
         private readonly NumericUpDown _numHeader = new NumericUpDown();
         private readonly DataGridView _grid = new DataGridView();
         private readonly Label _lblCandidates = new Label();
+        private readonly Button _btnAllOff = new Button();   // 候補のチェックを一括で外す（一部だけ伏せたいとき）
+        private readonly Button _btnAllOn = new Button();    // 一括で付け直す（既定の全マスクへ戻す）
         private readonly CheckedListBox _list = new CheckedListBox();
         private readonly CheckBox _chkReversible = new CheckBox();
         private readonly CheckBox _chkEncrypt = new CheckBox();
@@ -206,13 +208,36 @@ namespace JpPii.Excel
             _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "マスク", Width = W("マスク", 14), ReadOnly = true });
             Add(_grid, (lh + 16) + 6 * (lh + 10));   // 見出し＋ 6 行ぶん
 
+            // 候補の見出しと、一括の「すべて外す／すべて付ける」を同じ行に。
+            // 既定は全マスク（opt-out）。一括は「一部だけ伏せたい」ときに全部外してから付け直すためのもの。
+            var candHdr = new TableLayoutPanel { ColumnCount = 3, AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
+            candHdr.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            candHdr.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            candHdr.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             _lblCandidates.Text = "自由記述の候補";
             _lblCandidates.AutoSize = false;
-            _lblCandidates.Height = lh + 2;
+            _lblCandidates.Height = lh + 6;
+            _lblCandidates.TextAlign = ContentAlignment.MiddleLeft;
             _lblCandidates.AutoEllipsis = true;
             _lblCandidates.Font = new Font(Font, FontStyle.Bold);
-            _lblCandidates.Margin = new Padding(0, 10, 0, 0);
-            Add(_lblCandidates);
+            _lblCandidates.Margin = new Padding(0);
+            _lblCandidates.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            foreach (var b in new[] { _btnAllOff, _btnAllOn })
+            {
+                b.AutoSize = true;
+                b.Height = lh + 6;
+                b.Padding = new Padding(2, 0, 2, 0);
+                b.Margin = new Padding(3, 0, 0, 0);
+                b.Anchor = AnchorStyles.Right;
+            }
+            _btnAllOff.Text = "すべて外す";
+            _btnAllOn.Text = "すべて付ける";
+            tips.SetToolTip(_btnAllOff, "一覧の候補のチェックをすべて外します（伏せない）。\n一部だけ伏せたいときは、外してから伏せる語だけチェックを付けてください。");
+            tips.SetToolTip(_btnAllOn, "一覧の候補にすべてチェックを付けます（既定の全マスクに戻す）。");
+            candHdr.Controls.Add(_lblCandidates, 0, 0);
+            candHdr.Controls.Add(_btnAllOff, 1, 0);
+            candHdr.Controls.Add(_btnAllOn, 2, 0);
+            Add(candHdr);
             // CheckOnClick は切る: 1 回目のクリックで選択（＝シートで該当セルを選択して文脈を見る）、
             // 同じ行をもう 1 回クリックでチェックを外す／戻す。見てから決める順になる。
             _list.CheckOnClick = false;
@@ -368,6 +393,8 @@ namespace JpPii.Excel
                 }
                 BeginInvoke(new Action(() => Guard(() => RefreshPreview())));
             };
+            _btnAllOff.Click += (s, e) => Guard(() => BulkCheck(false));
+            _btnAllOn.Click += (s, e) => Guard(() => BulkCheck(true));
             _btnAdd.Click += (s, e) => Guard(AddManual);
             _txtManual.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Guard(AddManual); } };
             _btnGen.Click += (s, e) => { _txtPass.Text = GeneratePassphrase(); _chkShowPass.Checked = true; };
@@ -401,7 +428,7 @@ namespace JpPii.Excel
         {
             _busy = busy;
             // _grid は無効化しない（編集中に無効化すると表示が崩れる）。ハンドラ側で _busy を見る。
-            foreach (var b in new Control[] { _btnLoad, _btnAdd, _lnkSelectAll, _btnSanitize, _btnReset, _list, _numHeader, _chkShowColumnValues })
+            foreach (var b in new Control[] { _btnLoad, _btnAdd, _lnkSelectAll, _btnSanitize, _btnReset, _list, _numHeader, _chkShowColumnValues, _btnAllOff, _btnAllOn })
                 b.Enabled = !busy;
             if (busy) { UseWaitCursor = true; SetStatus(text ?? "処理中…"); }
             else UseWaitCursor = false;
@@ -770,14 +797,42 @@ namespace JpPii.Excel
                 if (sel >= 0 && sel < _list.Items.Count) _list.SelectedIndex = sel;
                 var hidden = _rows.Count - _listRows.Count;
                 _chkShowColumnValues.Text = "列指定の列の値も候補一覧に出す（値ごとに外す）" + (hidden > 0 && !_chkShowColumnValues.Checked ? "　" + hidden + " 件" : "");
-                _lblCandidates.Text = "自由記述の候補 (" + _listRows.Count + ")" +
+                // 「(12 / マスク 9)」。全部外した状態を黙って見せないため、0 件のときは赤くする
+                var on = _listRows.Count(r => !_unchecked.Contains(r.Text));
+                _lblCandidates.Text = "自由記述の候補 (" + _listRows.Count + (on == _listRows.Count ? "" : " / マスク " + on) + ")" +
                     (hidden > 0 && !_chkShowColumnValues.Checked ? "　列指定の値 " + hidden + " 件は非表示" : "") +
                     (_listRows.Count > 0 ? CandidatesHint : "");
+                _lblCandidates.ForeColor = (_listRows.Count > 0 && on == 0) ? Color.Firebrick : SystemColors.ControlText;
+                _btnAllOff.Enabled = _btnAllOn.Enabled = _listRows.Count > 0;
             }
             finally
             {
                 _rebuildingList = false;
             }
+        }
+
+        /// <summary>
+        /// 一覧に出ている候補のチェックを一括で外す／付ける。ItemCheck の個別ハンドラは
+        /// 1 回ずつプレビューを更新してしまうので、_rebuildingList で黙らせてから最後に 1 回更新する。
+        /// 対象は一覧に出ている行だけ（列指定の列の値は、列の「扱い」で決める）。
+        /// </summary>
+        private void BulkCheck(bool on)
+        {
+            if (_listRows.Count == 0) return;
+            _rebuildingList = true;
+            try
+            {
+                for (var i = 0; i < _listRows.Count; i++)
+                {
+                    if (on) _unchecked.Remove(_listRows[i].Text); else _unchecked.Add(_listRows[i].Text);
+                    _list.SetItemChecked(i, on);
+                }
+            }
+            finally
+            {
+                _rebuildingList = false;
+            }
+            RefreshPreview();
         }
 
         // ------------------------------------------------------------ 列の扱い・opt-out・手動追記・プレビュー

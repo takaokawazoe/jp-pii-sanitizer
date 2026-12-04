@@ -39,6 +39,10 @@
  .hlbox mark.here{outline:2px solid #0a7d64;outline-offset:1px}
  .cand-row.manual{background:#fff7e6}
  .madd{display:flex;gap:4px;margin:6px 0} .madd input{flex:1;min-width:0;font-size:12px} .madd select{font-size:12px}
+ /* 候補の見出し行: 件数（うちマスク何件）と一括の 外す／付ける */
+ .candhead{display:flex;align-items:center;gap:6px;margin-top:10px} .candhead h3{margin:0;flex:1}
+ .candhead #candCount{color:#555;font-weight:normal;font-size:12px}
+ .bulk{display:flex;gap:3px;align-items:center} .bulk select{font-size:12px} .bulk button{padding:3px 8px;font-size:12px}
  .hlbox{border:1px solid #ddd;border-radius:6px;padding:10px;margin:8px 0;white-space:pre-wrap;font-size:13px}
  .hlbox mark.cand{background:var(--cand)} .hlbox mark.auto{background:var(--auto);border-radius:2px}
  .legend span{display:inline-block;padding:1px 8px;border-radius:3px;margin-right:8px;font-size:12px}
@@ -64,7 +68,12 @@
      <button id="open">📂 ファイルを追加</button>
      <div id="status">対応: docx / pptx / xlsx / pdf / csv / txt / msg / eml</div>
      <div id="loaded"></div>
-     <h3 style="margin-bottom:2px">候補（既定＝全マスク・外すものだけチェックを外す）</h3>
+     <!-- 既定は全マスク（opt-out）。一括ボタンは「一部だけマスクしたい」ときに全部外してから
+          付け直すためのもの。押した直後にプレビューを更新して、画面と結果を一致させる。 -->
+     <div class="candhead">
+       <h3 title="既定は全マスク。チェックを外した候補はマスクされません">候補 <span id="candCount"></span></h3>
+       <span class="bulk"><select id="bulkType" title="一括操作の対象"><option value="">すべて</option><option value="PERSON">人名</option><option value="ORGANIZATION">会社</option><option value="LOCATION">住所</option></select><button class="sec" id="bulkOff" title="対象の候補のチェックを外す（マスクしない）">外す</button><button class="sec" id="bulkOn" title="対象の候補にチェックを付ける（マスクする）">付ける</button></span>
+     </div>
    </div>
    <div id="cands"></div>
    <div class="leftbot">
@@ -113,6 +122,10 @@
  let jumpTerm=null, jumpIdx=0;
  // 選択を変えてからプレビューを更新するまでの間、件数は古い。薄く出して黙らない。
  let countsStale=false;
+ // チェックを外した候補（text\0type）。行は renderCands で作り直すので、状態は DOM に持たせない。
+ // 以前は DOM だけに持っていて、プレビュー更新で行を作り直した瞬間に全部チェック済みへ戻っていた。
+ const unchecked=new Set();
+ const ckey=(text,type)=>text+'\u0000'+type;
  // 対応表の書式は JSONL。**JS では組み立てない・解釈しない。** ネイティブ側の
  // mapping_io が唯一のシリアライザで、CLI (jp-pii-sanitizer-cli) と同じものを読み書きする。
  // 以前は JS が CSV を組み立てていたため、GUI が保存した対応表を CLI の restore が
@@ -203,7 +216,7 @@
    const row=document.createElement('div');
    row.className='cand-row'+(isManual?' manual':''); row.dataset.text=text; row.dataset.type=type;
    const ty=JP[type]||type;
-   row.innerHTML='<input type="checkbox" checked><span class="t">'+esc(text)+
+   row.innerHTML='<input type="checkbox"'+(unchecked.has(ckey(text,type))?'':' checked')+'><span class="t">'+esc(text)+
      '</span><span class="n'+(countsStale?' stale':'')+'">'+spanCount(text)+
      '</span><span class="ty">'+ty+'</span>';
    // クリックはテキスト部分だけ。チェックボックスと ✕ に付けると、外そうとして飛んでしまう。
@@ -220,6 +233,27 @@
    candidates.forEach(c=>$('cands').appendChild(makeRow(c.text, c.entity_type, false)));
    manual.forEach(m=>$('cands').appendChild(makeRow(m.text, m.type, true)));
    $('status').textContent=candidates.length+' 件検出'+(manual.length?(' ＋手動'+manual.length+' 件'):'');
+   renderCandCount();
+ }
+ // 「12 件（マスク 9 件）」。全部外した状態を黙って見せないため、0 件のときは赤くする。
+ function renderCandCount(){
+   const rows=[...document.querySelectorAll('.cand-row')];
+   const on=rows.filter(r=>r.querySelector('input').checked).length;
+   const el=$('candCount');
+   el.textContent = rows.length ? rows.length+' 件（マスク '+on+' 件）' : '';
+   el.style.color = (rows.length && on===0) ? '#c00' : '';
+ }
+ // 一括: type が空なら全候補、指定があればその種別だけ。手動追記も対象（種別で選べる）。
+ // 直後にプレビューを更新する——一括で変えた後に古いハイライトが残ると、何がマスクされるか読めない。
+ function bulkCheck(type, on){
+   document.querySelectorAll('.cand-row').forEach(r=>{
+     if(type && r.dataset.type!==type) return;
+     r.querySelector('input').checked=on;
+     const k=ckey(r.dataset.text, r.dataset.type);
+     if(on) unchecked.delete(k); else unchecked.add(k);
+   });
+   renderCandCount();
+   if(blocks.length) send({cmd:'preview', confirmed:currentConfirmed()});
  }
  function addManual(){
    const t=$('maddText').value.trim(); if(!t) return;
@@ -372,6 +406,7 @@
    // 直後に「サニタイズ実行」を押すと消したはずの文書が結果画面に出る。
    send({cmd:'reset'});
    openedPaths=[]; candidates=[]; blocks=[]; manual=[]; lastSanitized=''; mappingJsonl=''; mappingCount=0; docBase='output';
+   unchecked.clear();
    renderLoaded(); renderCands(); renderPreview();
    $('resultBody').innerHTML='<p style="color:#666">「▶ サニタイズ実行」を押すと、ここに結果と対応表が表示されます。</p>';
    $('status').textContent='対応: docx / pptx / xlsx / pdf / csv / txt / msg / eml';
@@ -383,10 +418,15 @@
  // 選択が変わるとスパンが変わる（長い候補が先に取るため）。プレビューを更新するまで件数は古い。
  $('cands').addEventListener('change', e=>{
    if(e.target && e.target.type==='checkbox'){
+     const row=e.target.closest('.cand-row');
+     if(row){ const k=ckey(row.dataset.text,row.dataset.type); if(e.target.checked) unchecked.delete(k); else unchecked.add(k); }
      countsStale=true;
      document.querySelectorAll('.cand-row .n').forEach(n=>n.classList.add('stale'));
+     renderCandCount();
    }
  });
+ $('bulkOff').onclick=()=>bulkCheck($('bulkType').value, false);
+ $('bulkOn').onclick=()=>bulkCheck($('bulkType').value, true);
  $('san').onclick=()=>{ const rev=document.querySelector('input[name=rev]:checked').value==='1';
    send({cmd:'sanitize', confirmed:currentConfirmed(), reversible:rev}); };
  // 対応表は解釈せずそのままネイティブへ渡す（読み手は CLI と同じ mapping_io）。
