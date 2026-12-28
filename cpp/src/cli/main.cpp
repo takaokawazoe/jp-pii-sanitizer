@@ -5,6 +5,8 @@
 //   mask    <files...> [--candidates cand.jsonl]        sanitize -> text
 //                      [--reversible --mapping map.jsonl] [-o out.txt]
 //   restore --mapping map.jsonl [-i in.txt] [-o out.txt]   token text -> real names
+//   sanitize-tree <dir> [--backup DIR | --no-backup] [--report F] [--dry-run] ...
+//                      フォルダ配下を 1 件ずつ**上書き**（書き戻し: inplace.hpp）
 //
 // The candidate JSONL is the authority: `mask --candidates f` masks exactly the
 // terms in f (+ the always-automatic email/phone/postal), no model needed.
@@ -15,7 +17,11 @@
 // ingests .msg (this TU pulls in Aspose) and builds without WebView2 -> the CLI
 // is cross-platform. The per-doc candidate merge mirrors appcore::Core::extract.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -43,6 +49,7 @@
 #include "extractors.hpp"
 #include "file_io.hpp"
 #include "hf_ner.hpp"
+#include "inplace.hpp"
 #include "json.hpp"
 #include "mapping_io.hpp"
 #include "msg.hpp"
@@ -597,6 +604,14 @@ struct Args {
   int header_row = 0;          // --header-row N（1始まり・0=自動）
   std::string sheet;           // --sheet NAME（xlsx）
   std::vector<std::string> name_cols, company_cols;  // --name-cols / --company-cols
+  // sanitize-tree（書き戻し）
+  std::string backup;          // --backup DIR（省略時は <dir>_backup_<日時> を隣に作る）
+  bool no_backup = false;      // --no-backup
+  std::string report;          // --report F（省略時はバックアップ先の report.jsonl）
+  bool resume = false;         // --resume（report で ok 済みのファイルを飛ばす）
+  bool dry_run = false;        // --dry-run（書かずに件数だけ）
+  bool keep_mtime = false;     // --keep-mtime（更新日時を元に戻す）
+  std::vector<std::string> include;  // --include ext,ext（既定は対応形式すべて）
 };
 
 std::vector<std::string> split_commas(const std::string& s) {
@@ -617,7 +632,7 @@ std::vector<std::string> split_commas(const std::string& s) {
 
 Args parse_args(int argc, char** argv) {
   Args a;
-  if (argc < 2) die("サブコマンドが必要です（detect | mask | restore）");
+  if (argc < 2) die("サブコマンドが必要です（detect | mask | restore | sanitize-tree）");
   a.sub = argv[1];
   auto need = [&](int& i) -> std::string {
     if (i + 1 >= argc) die(std::string(argv[i]) + " に値が必要です");
@@ -640,6 +655,13 @@ Args parse_args(int argc, char** argv) {
     else if (t == "--header-row") a.header_row = numparse::to_int(need(i), 0);
     else if (t == "--name-cols") a.name_cols = split_commas(need(i));
     else if (t == "--company-cols") a.company_cols = split_commas(need(i));
+    else if (t == "--backup") a.backup = need(i);
+    else if (t == "--no-backup") a.no_backup = true;
+    else if (t == "--report") a.report = need(i);
+    else if (t == "--resume") a.resume = true;
+    else if (t == "--dry-run") a.dry_run = true;
+    else if (t == "--keep-mtime") a.keep_mtime = true;
+    else if (t == "--include") a.include = split_commas(need(i));
     else if (!t.empty() && t[0] == '-') die("不明なオプション: " + t);
     else a.files.push_back(t);
   }
@@ -808,6 +830,362 @@ int cmd_restore(const Args& a) {
   return 0;
 }
 
+// ---------------------------------------------------------------- sanitize-tree（書き戻し）
+// フォルダ配下を再帰的に辿り、1 件ずつ元の形式のまま上書きする。置換の本体は inplace.hpp。
+// ここにあるのは巡回・検知（NER）・バックアップ・一時ファイル経由の置き換え・report だけ。
+//
+// 安全側の作法:
+// - 一時ファイルに書いてから rename で置き換える（途中で落ちても元ファイルは壊れない）
+// - 既定でバックアップを取る（消しすぎたときに戻せる唯一の手段）。要らない人だけ --no-backup
+// - 安全ゲートに残ったファイルは**上書きしない**で report に記録する
+// - report にはファイル名と件数だけ書き、残った値そのもの（生の PII）は stderr にだけ出す
+namespace fs = std::filesystem;
+
+// UTF-8 ⇔ fs::path。MSVC の fs::path(std::string) は ANSI(cp932) 解釈なのでワイド経由にする。
+fs::path to_path(const std::string& u8) {
+#ifdef _WIN32
+  return fs::path(fileio::widen(u8));
+#else
+  return fs::path(u8);
+#endif
+}
+std::string to_u8(const fs::path& p) {
+#ifdef _WIN32
+  return wide_to_utf8(p.wstring().c_str());
+#else
+  return p.string();
+#endif
+}
+
+std::string timestamp_now() {
+  const std::time_t t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm tm{};
+#ifdef _WIN32
+  localtime_s(&tm, &t);
+#else
+  localtime_r(&t, &tm);
+#endif
+  char buf[32];
+  std::strftime(buf, sizeof buf, "%Y%m%d-%H%M%S", &tm);
+  return buf;
+}
+
+/// 拡張子 → 扱い。"" は対象外。
+std::string tree_kind(const std::string& ext) {
+  if (ext == "txt" || ext == "md") return "text";
+  if (ext == "csv") return "csv";
+  if (ext == "docx" || ext == "docm") return "docx";
+  if (ext == "xlsx" || ext == "xlsm") return "xlsx";
+  if (ext == "pptx" || ext == "pptm") return "pptx";
+  if (ext == "pdf") return "pdf";
+  if (ext == "msg" || ext == "eml") return "mail";
+  return "";
+}
+
+struct TreeOutcome {
+  std::string status;   // ok | dry-run | unchanged | pdf-text | unsupported | skipped | failed
+  std::string kind;
+  std::string reason;
+  std::size_t values = 0, replacements = 0, leaks = 0;
+  std::vector<std::string> warnings;
+  std::string out;      // pdf → txt の出力先
+};
+
+/// 本文（ルビ注記ありとなし）とファイル名から確定語を作る。
+/// ルビ「山田(やまだ)太郎」は NER には剥いだ形で見せるが、置換は原文に掛けるので、剥いだ形と
+/// 原文の両方で検知しておく（原文側で「山田」「太郎」が別候補として出れば、そちらが当たる）。
+/// extra は従来の抽出器（detect/mask と同じ読み方）のテキスト。OOXML は XML を直接読む構造
+/// テキストと両方に NER を掛けて**和集合**を取る。NER は前後の文脈とチャンク境界で結果が
+/// 揺れるので、読み方を 2 通りにすると取りこぼしが減る（過検出は許容する用途）。
+std::vector<tokenizer::ConfirmedTerm> detect_terms(Engine& eng, const std::string& text, const std::string& basename,
+                                                   const std::string& extra = "") {
+  std::vector<step5::FileResult> files;
+  step5::FileResult a;
+  a.source = basename;
+  a.kind = "text";
+  a.text = utf8::repair(text);
+  files.push_back(std::move(a));
+  const std::string stripped = extractors::strip_ruby(files[0].text);
+  if (stripped != files[0].text) {
+    step5::FileResult b;
+    b.kind = "text";
+    b.text = stripped;
+    files.push_back(std::move(b));
+  }
+  if (!extra.empty()) {
+    step5::FileResult c;
+    c.kind = "text";
+    c.text = utf8::repair(extra);
+    files.push_back(std::move(c));
+  }
+  std::vector<tokenizer::ConfirmedTerm> out;
+  for (const auto& c : detect_candidates(eng, files)) out.push_back({c.text, c.entity_type});
+  return out;
+}
+
+/// 一時ファイルに書いてから置き換える。失敗なら理由を返す（空なら成功）。
+std::string replace_file(const fs::path& target, const std::string& bytes, bool keep_mtime) {
+  std::error_code ec;
+  fs::file_time_type mtime{};
+  if (keep_mtime) mtime = fs::last_write_time(target, ec);
+  const fs::path tmp = fs::path(target.native() + fs::path(".jppii-tmp").native());  // 同じフォルダに作る（rename を同一ボリュームに）
+  if (!fileio::write_all(to_u8(tmp), bytes)) return "一時ファイルを書けません";
+  fs::rename(tmp, target, ec);
+  if (ec) {
+    fs::remove(tmp, ec);
+    return "置き換えに失敗（読み取り専用か使用中）";
+  }
+  if (keep_mtime) fs::last_write_time(target, mtime, ec);
+  return "";
+}
+
+/// バックアップへコピー（既にあれば残す＝最初の原本が真）。失敗なら理由。
+std::string backup_file(const fs::path& src, const fs::path& root, const fs::path& backup_dir) {
+  std::error_code ec;
+  const fs::path rel = fs::relative(src, root, ec);
+  if (ec) return "相対パスを求められません";
+  const fs::path dst = backup_dir / rel;
+  fs::create_directories(dst.parent_path(), ec);
+  if (ec) return "バックアップ先を作れません";
+  fs::copy_file(src, dst, fs::copy_options::skip_existing, ec);
+  if (ec) return "バックアップに失敗: " + ec.message();
+  return "";
+}
+
+TreeOutcome process_tree_file(Engine& eng, const Args& a, const fs::path& root, const fs::path& path,
+                              const fs::path& backup_dir) {
+  TreeOutcome o;
+  const std::string u8 = to_u8(path);
+  const std::string base = basename_of(u8);
+  const std::string ext = ext_of(u8);
+  o.kind = tree_kind(ext);
+  if (o.kind == "mail") { o.status = "unsupported"; o.reason = "msg/eml は書き戻しに対応していません（必要なら保存した添付や本文を個別に処理）"; return o; }
+
+  std::error_code ec;
+  const auto size = fs::file_size(path, ec);
+  if (ec) { o.status = "failed"; o.reason = "サイズを取得できません"; return o; }
+  if (size > 256u * 1024u * 1024u) { o.status = "skipped"; o.reason = "256 MiB を超えるファイルは対象外"; return o; }
+
+  // ファイル名そのものに候補があれば知らせる（名前は変えない）
+  try {
+    eng.load_ner(); eng.load_sudachi();
+    if (!step2::extract_candidates(*eng.patterns, *eng.sd, *eng.ner, base).empty())
+      o.warnings.push_back("ファイル名に個人情報の候補があります（名前は変更していません）");
+  } catch (...) {}
+
+  inplace::Result res;
+  inplace::Masker m;
+  m.sd = eng.sd.get();
+  std::string pdf_text;
+
+  try {
+    if (o.kind == "pdf") {
+      pdf_text = utf8::repair(pdf::extract_pdf(u8));
+      m.confirmed = detect_terms(eng, pdf_text, base);
+      const std::string masked = m.apply(pdf_text);
+      res.leaks = m.gate(masked, true);
+      res.changed = true;
+      res.bytes = masked;
+    } else {
+      const std::string bytes = fileio::read_all(u8);
+      if (bytes.empty() && size > 0) { o.status = "failed"; o.reason = "読めません（使用中か権限なし）"; return o; }
+      if (o.kind == "text") {
+        std::string text;
+        inplace::decode_text(bytes, text);
+        m.confirmed = detect_terms(eng, text, base);
+        res = inplace::rewrite_text(bytes, m);
+      } else if (o.kind == "csv") {
+        std::string text;
+        inplace::decode_text(bytes, text);
+        m.confirmed = detect_terms(eng, inplace::csv_detection_text(extractors::parse_csv(text)), base);
+        res = inplace::rewrite_csv(bytes, m);
+      } else {
+        std::vector<inplace::ZipEntry> entries;
+        std::string err;
+        if (!inplace::zip_load(bytes, entries, err)) { o.status = "failed"; o.reason = err; return o; }
+        // 従来の抽出器のテキスト（detect/mask と同じ読み方）も検知に掛ける
+        std::string extra;
+        try {
+          if (o.kind == "docx") extra = ooxml::extract_docx(u8);
+          else if (o.kind == "pptx") extra = ooxml::extract_pptx(u8);
+          else if (o.kind == "xlsx") extra = ooxml::read_xlsx_prose(u8);
+        } catch (...) {}
+        m.confirmed = detect_terms(eng, inplace::detection_text(entries, o.kind), base, extra);
+        res = inplace::rewrite_ooxml(entries, o.kind, m);
+      }
+    }
+  } catch (const std::exception& ex) {
+    o.status = "failed";
+    o.reason = std::string("処理中に例外: ") + ex.what();
+    return o;
+  }
+
+  if (std::getenv("JPPII_GATE_DEBUG")) {
+    for (const auto& t : m.confirmed) std::fprintf(stderr, "    term: [%s] %s%s\n", t.text.c_str(), t.entity_type.c_str(), t.whole_word ? " (whole)" : "");
+    for (const auto& [v, tok] : m.tok.mapping_ordered()) std::fprintf(stderr, "    map: [%s] -> %s\n", v.c_str(), tok.c_str());
+  }
+  o.values = m.tok.mapping_ordered().size();
+  o.replacements = m.replacements;
+  o.leaks = res.leaks.size();
+  for (const auto& w : res.warnings) o.warnings.push_back(w);
+  if (!res.error.empty()) { o.status = "failed"; o.reason = res.error; return o; }
+  if (!res.leaks.empty()) {
+    o.status = "failed";
+    o.reason = "安全ゲート: 固有情報が残るため上書きしませんでした（" + std::to_string(res.leaks.size()) + " 件）";
+    std::fprintf(stderr, "  残存 %s:", base.c_str());
+    for (std::size_t i = 0; i < res.leaks.size() && i < 8; ++i) std::fprintf(stderr, " %s", res.leaks[i].c_str());
+    std::fprintf(stderr, "\n");
+    return o;
+  }
+
+  if (o.kind == "pdf") {
+    const fs::path txt = fs::path(path.native() + fs::path(".txt").native());
+    o.out = to_u8(txt);
+    if (a.dry_run) { o.status = "dry-run"; return o; }
+    if (!fileio::write_all(o.out, res.bytes)) { o.status = "failed"; o.reason = "テキストを書けません"; return o; }
+    if (!a.no_backup) {
+      const std::string b = backup_file(path, root, backup_dir);
+      if (!b.empty()) { o.status = "failed"; o.reason = b; return o; }
+      fs::remove(path, ec);
+      if (ec) o.warnings.push_back("元の pdf を削除できませんでした");
+    } else {
+      o.warnings.push_back("元の pdf はそのまま残っています（--no-backup のため削除しない）");
+    }
+    o.status = "pdf-text";
+    return o;
+  }
+
+  if (!res.changed) { o.status = "unchanged"; return o; }
+  if (a.dry_run) { o.status = "dry-run"; return o; }
+  if (!a.no_backup) {
+    const std::string b = backup_file(path, root, backup_dir);
+    if (!b.empty()) { o.status = "failed"; o.reason = b; return o; }
+  }
+  const std::string r = replace_file(path, res.bytes, a.keep_mtime);
+  if (!r.empty()) { o.status = "failed"; o.reason = r; return o; }
+  o.status = "ok";
+  return o;
+}
+
+/// --resume 用: report で処理済み（ok / unchanged / pdf-text）のファイル。
+std::set<std::string> done_in_report(const std::string& report_u8) {
+  std::set<std::string> done;
+  const std::string body = fileio::read_all(report_u8);
+  std::istringstream in(body);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty()) continue;
+    try {
+      const json j = json::parse(line);
+      const std::string st = j.value("status", std::string());
+      if (st == "ok" || st == "unchanged" || st == "pdf-text") done.insert(j.value("file", std::string()));
+    } catch (...) {}
+  }
+  return done;
+}
+
+bool path_within(const fs::path& p, const fs::path& dir) {
+  std::error_code ec;
+  const fs::path a = fs::weakly_canonical(p, ec), b = fs::weakly_canonical(dir, ec);
+  auto ai = a.begin(), bi = b.begin();
+  for (; bi != b.end(); ++ai, ++bi)
+    if (ai == a.end() || *ai != *bi) return false;
+  return true;
+}
+
+int cmd_tree(const Args& a) {
+  if (a.files.empty()) die("sanitize-tree: 対象フォルダを指定してください");
+  const fs::path root = to_path(a.files[0]);
+  std::error_code ec;
+  if (!fs::is_directory(root, ec)) die("フォルダではありません: " + a.files[0]);
+  if (!a.backup.empty() && a.no_backup) die("--backup と --no-backup は同時に指定できません");
+
+  // バックアップ先と report の既定: フォルダの隣
+  const fs::path root_abs = fs::absolute(root, ec);
+  const std::string stamp = timestamp_now();
+  fs::path backup_dir;
+  if (!a.no_backup)
+    backup_dir = a.backup.empty() ? root_abs.parent_path() / to_path(to_u8(root_abs.filename()) + "_backup_" + stamp)
+                                  : to_path(a.backup);
+  fs::path report_path = a.report.empty()
+      ? (!a.no_backup ? backup_dir / "report.jsonl"
+                      : root_abs.parent_path() / to_path(to_u8(root_abs.filename()) + "_sanitize_report_" + stamp + ".jsonl"))
+      : to_path(a.report);
+
+  std::set<std::string> include;
+  if (a.include.empty()) include = {"txt", "md", "csv", "docx", "docm", "xlsx", "xlsm", "pptx", "pptm", "pdf", "msg", "eml"};
+  else for (auto e : a.include) { if (!e.empty() && e[0] == '.') e.erase(0, 1); include.insert(to_lower(e)); }
+
+  // 先に一覧を作る（処理中にできるバックアップや report を拾わないため）。並びは決定的に
+  std::vector<fs::path> targets;
+  std::size_t ignored = 0;
+  for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec)) {
+    if (ec) { ec.clear(); continue; }
+    const fs::path p = it->path();
+    if (it->is_directory(ec)) {
+      if ((!backup_dir.empty() && path_within(p, backup_dir))) it.disable_recursion_pending();
+      continue;
+    }
+    if (!it->is_regular_file(ec)) continue;
+    if (!backup_dir.empty() && path_within(p, backup_dir)) continue;
+    if (path_within(p, report_path) ) continue;
+    const std::string u8 = to_u8(p);
+    if (u8.size() > 10 && u8.compare(u8.size() - 10, 10, ".jppii-tmp") == 0) continue;
+    if (!include.count(ext_of(u8))) { ++ignored; continue; }
+    targets.push_back(p);
+  }
+  std::sort(targets.begin(), targets.end(), [](const fs::path& x, const fs::path& y) { return to_u8(x) < to_u8(y); });
+
+  std::set<std::string> done;
+  if (a.resume) done = done_in_report(to_u8(report_path));
+
+  if (!a.dry_run) {
+    if (!a.no_backup) { fs::create_directories(backup_dir, ec); if (ec) die("バックアップ先を作れません: " + to_u8(backup_dir)); }
+    fs::create_directories(report_path.parent_path(), ec);
+  }
+  std::ofstream rep;
+  if (!a.dry_run || !a.report.empty()) {
+#ifdef _WIN32
+    rep.open(report_path.wstring(), std::ios::binary | std::ios::app);
+#else
+    rep.open(report_path.string(), std::ios::binary | std::ios::app);
+#endif
+    if (!rep) die("report を開けません: " + to_u8(report_path));
+  }
+
+  std::fprintf(stderr, "sanitize-tree: %zu 件（対象外 %zu 件）%s\n", targets.size(), ignored, a.dry_run ? "  [dry-run]" : "");
+  if (!a.no_backup) std::fprintf(stderr, "  バックアップ: %s\n", to_u8(backup_dir).c_str());
+  std::fprintf(stderr, "  report: %s\n", to_u8(report_path).c_str());
+
+  Engine eng(dataroot::resolve(a.data));
+  eng.load_ner();
+  eng.load_sudachi();
+
+  std::map<std::string, std::size_t> tally;
+  std::size_t n = 0;
+  for (const auto& p : targets) {
+    ++n;
+    const std::string rel = to_u8(fs::relative(p, root, ec));
+    if (done.count(rel)) { ++tally["resumed"]; continue; }
+    const TreeOutcome o = process_tree_file(eng, a, root, p, backup_dir);
+    ++tally[o.status];
+    json j = {{"file", rel}, {"status", o.status}, {"kind", o.kind}, {"values", o.values},
+              {"replacements", o.replacements}};
+    if (o.leaks) j["leaks"] = o.leaks;
+    if (!o.reason.empty()) j["reason"] = o.reason;
+    if (!o.out.empty()) j["out"] = o.out;
+    if (!o.warnings.empty()) j["warnings"] = o.warnings;
+    if (rep) { rep << j.dump() << "\n"; rep.flush(); }
+    std::fprintf(stderr, "[%zu/%zu] %-10s %s%s%s\n", n, targets.size(), o.status.c_str(), rel.c_str(),
+                 o.reason.empty() ? "" : " — ", o.reason.c_str());
+  }
+
+  std::fprintf(stderr, "sanitize-tree: 完了");
+  for (const auto& [k, v] : tally) std::fprintf(stderr, "  %s=%zu", k.c_str(), v);
+  std::fprintf(stderr, "\n");
+  return tally.count("failed") ? 3 : 0;
+}
+
 void print_usage() {
   std::fprintf(stderr,
     "jp-pii-sanitizer CLI\n"
@@ -815,6 +1193,12 @@ void print_usage() {
     "  mask    <files...> [--candidates cand.jsonl] [--reversible --mapping map.jsonl]\n"
     "                     [-o out.txt] [--data DIR]\n"
     "  restore --mapping map.jsonl [-i in.txt] [-o out.txt]\n"
+    "  sanitize-tree <dir> [--backup DIR | --no-backup] [--report F] [--resume]\n"
+    "                      [--dry-run] [--keep-mtime] [--include txt,csv,docx,...] [--data DIR]\n"
+    "                      フォルダ配下を再帰的に、1 件ずつ**上書き**する（不可逆・全マスク）。\n"
+    "                      txt/md/csv/docx/xlsx/pptx(+docm/xlsm/pptm) は形式のまま、pdf は隣に\n"
+    "                      <名前>.pdf.txt を書く。msg/eml は未対応として記録。既定でバックアップ\n"
+    "                      を <dir>_backup_<日時> に取る。結果は report.jsonl（1 行 1 ファイル）。\n"
     "\n"
     "  対応表のパスフレーズ保護（既定はオフ）\n"
     "    --encrypt-mapping                    mask: 対応表を暗号化して書く\n"
@@ -850,6 +1234,7 @@ int main(int argc, char** argv) {
     if (a.sub == "detect") return cmd_detect(a);
     if (a.sub == "mask") return cmd_mask(a);
     if (a.sub == "restore") return cmd_restore(a);
+    if (a.sub == "sanitize-tree") return cmd_tree(a);
     if (a.sub == "-h" || a.sub == "--help" || a.sub == "help") { print_usage(); return 0; }
     std::fprintf(stderr, "error: 不明なサブコマンド: %s\n", a.sub.c_str());
     print_usage();

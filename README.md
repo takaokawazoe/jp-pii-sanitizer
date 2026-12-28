@@ -122,6 +122,34 @@ jp-pii-sanitizer-cli restore --mapping mapping.jsonl -i ai_reply.txt -o final.tx
   The mapping file is your most sensitive artifact — treat it like a password
   and delete it when done.
 
+**Sanitizing a whole folder in place (`sanitize-tree`).** For thousands of files
+that must be kept in their original format, the CLI can walk a folder
+recursively and overwrite each file with PII masked, loading the model once:
+
+```sh
+jp-pii-sanitizer-cli sanitize-tree D:\archive --dry-run     # count only, nothing written
+jp-pii-sanitizer-cli sanitize-tree D:\archive                # backup to D:\archive_backup_<timestamp>, then overwrite
+jp-pii-sanitizer-cli sanitize-tree D:\archive --resume       # continue an interrupted run
+```
+
+- Irreversible, masks everything it detects (over-detection is accepted; there is
+  no per-file review). `.txt .md .csv .docx .xlsx .pptx` (+ `.docm .xlsm .pptm`)
+  are rewritten in their own format: Word/PowerPoint text runs, headers, footers,
+  footnotes, comments, notes, document properties (author/company), Excel shared
+  strings and furigana. Spreadsheet columns whose header says name/phone/
+  e-mail/address/company/ID are masked cell by cell. `.pdf` cannot be edited and is
+  written out as `<name>.pdf.txt` next to it (the PDF moves to the backup).
+  `.msg .eml` are left untouched and reported.
+- **A backup is taken by default** into `<dir>_backup_<timestamp>` (same relative
+  paths); `--backup DIR` chooses the place, `--no-backup` skips it. Files are
+  replaced through a temp file, so an interrupted run never leaves a half-written
+  document.
+- **A file that fails the safety gate is not overwritten** (status `failed`,
+  exit code 3). Each file gets one JSONL line in `report.jsonl` (status, counts,
+  warnings such as "18 images could not be inspected"); raw PII never goes to the report.
+- Images, embedded objects and macros inside Office files cannot be inspected —
+  the report warns about them.
+
 > Design & implementation notes (why the CLI is shaped this way): [docs/cli.md](docs/cli.md).
 
 ### Build from source
@@ -254,6 +282,31 @@ jp-pii-sanitizer-cli restore --mapping mapping.jsonl -i ai_reply.txt -o final.tx
   で編集用の雛形を出力できます。表の出力は件数要約のみで、生の行は AI に渡りません。
 - 対応形式: `.docx .pptx .xlsx .pdf .csv .txt .msg .eml`。全オプションは `--help`。
   対応表ファイルは最も機微な成果物です。パスワードのように扱い、不要になったら削除してください。
+
+**フォルダ配下をまとめて上書き（`sanitize-tree`）。** 数千件のファイルを元の形式のまま
+残したい場合、フォルダを再帰的に辿り、モデルを 1 回だけ読み込んで 1 件ずつ上書きできます。
+
+```sh
+jp-pii-sanitizer-cli sanitize-tree D:\archive --dry-run     # 件数だけ数える（何も書かない）
+jp-pii-sanitizer-cli sanitize-tree D:\archive                # D:\archive_backup_<日時> に退避してから上書き
+jp-pii-sanitizer-cli sanitize-tree D:\archive --resume       # 中断した続きから
+```
+
+- 不可逆で、検出したものはすべてマスクします（過検出は許容。ファイルごとのレビューは
+  ありません）。`.txt .md .csv .docx .xlsx .pptx`（＋`.docm .xlsm .pptm`）は元の形式のまま
+  書き戻します。Word／PowerPoint の本文・ヘッダー・フッター・脚注・コメント・ノート・
+  文書プロパティ（作成者・会社）、Excel の共有文字列とふりがなが対象です。見出しが
+  氏名・電話・メール・住所・会社・番号の列はセル丸ごと伏せます。`.pdf` は編集できないので
+  隣に `<名前>.pdf.txt` を書き出します（元の PDF はバックアップへ移動）。`.msg .eml` は
+  触らずに記録だけ残します。
+- **既定でバックアップ**を `<フォルダ>_backup_<日時>` に取ります（相対パスはそのまま）。
+  `--backup DIR` で場所を指定、`--no-backup` で省略できます。置き換えは一時ファイル経由なので、
+  途中で止まっても書きかけの文書は残りません。
+- **安全ゲートに残ったファイルは上書きしません**（status `failed`、終了コード 3）。
+  結果は `report.jsonl` に 1 ファイル 1 行（状態・件数・「画像 18 件は確認できません」などの警告）。
+  生の個人情報は report に書きません。
+- Office ファイル内の画像・埋め込みオブジェクト・マクロの中身は確認できないため、
+  report に警告として残します。
 
 > 設計・実装メモ（なぜこの形か）: [docs/cli.md](docs/cli.md)。
 

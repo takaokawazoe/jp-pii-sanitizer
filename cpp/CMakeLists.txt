@@ -184,6 +184,20 @@ if(EXISTS ${PCRE2_DIR}/CMakeLists.txt)
       ${CMAKE_CURRENT_BINARY_DIR}/pcre2)
     target_link_libraries(phase5_core PRIVATE ${SHIM_LIB} pcre2-8 ${SYS_LIBS})
 
+    # 書き戻し（inplace.hpp）の試験。合成の docx/xlsx/pptx/csv/txt をその場で組み立て、
+    # 置換 → 再抽出 → 安全ゲートを検査する。ONNX は不要（確定語を固定で与える）。
+    add_executable(inplace_tests src/inplace_tests.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz/miniz.c
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pugixml/src/pugixml.cpp)
+    add_dependencies(inplace_tests sudachi_shim_build)
+    target_include_directories(inplace_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pugixml/src
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${CMAKE_CURRENT_BINARY_DIR}/pcre2)
+    target_link_libraries(inplace_tests PRIVATE ${SHIM_LIB} pcre2-8 ${SYS_LIBS})
+
     # Phase 4: 入口（extractors）。OOXML = ZIP(miniz) + XML(pugixml)、PDF = PDFium。
     set(PDFIUM_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pdfium)
     if(WIN32)

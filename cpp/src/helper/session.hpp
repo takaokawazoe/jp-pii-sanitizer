@@ -438,18 +438,7 @@ class Session {
 
   /// 弱い値: 1 文字、または数字（半角・全角）だけで 5 文字未満。自分のセルでは伏せるが、
   /// 他のセルへ探しに行かない（波及もゲートもしない）。「1」「0042」が日付や数量の中で当たるため。
-  static bool weak_value(const std::string& v) {
-    std::size_t chars = 0;
-    bool digits_only = true;
-    for (std::size_t i = 0; i < v.size();) {
-      std::size_t n;
-      const char32_t cp = utf8::decode_cp(v, i, &n);
-      i += n;
-      ++chars;
-      if (!((cp >= '0' && cp <= '9') || (cp >= 0xFF10 && cp <= 0xFF19))) digits_only = false;
-    }
-    return chars <= 1 || (digits_only && chars < 5);
-  }
+  static bool weak_value(const std::string& v) { return tokenizer::is_weak_column_value(v); }
 
   /// 列指定の値の集合: 波及させる値（strong）と、自分のセルでだけ伏せる値（weak）。
   /// confirmed に載っている語はアドインが辞書として扱っているので、どちらにも入れない。

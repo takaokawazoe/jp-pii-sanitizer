@@ -88,6 +88,19 @@ PIIサニタイザ（ポータブル版）
     jp-pii-sanitizer-cli.exe restore --mapping mapping.jsonl -i ai_reply.txt -o final.txt
   詳細は jp-pii-sanitizer-cli.exe --help、および README のCLI節を参照。
 
+■ フォルダ配下をまとめて上書き（sanitize-tree）
+  数千件のファイルを元の形式のまま残したいときは、フォルダを指定して 1 件ずつ上書きできます。
+    jp-pii-sanitizer-cli.exe sanitize-tree D:\archive --dry-run   ← 件数だけ数える（何も書かない）
+    jp-pii-sanitizer-cli.exe sanitize-tree D:\archive             ← D:\archive_backup_<日時> に退避してから上書き
+    jp-pii-sanitizer-cli.exe sanitize-tree D:\archive --resume    ← 中断した続きから
+  ・不可逆で、検出したものはすべてマスクします（ファイルごとのレビューはありません）
+  ・txt/md/csv/docx/xlsx/pptx は形式のまま書き戻し。pdf は隣に <名前>.pdf.txt を書き出し、
+    msg/eml は触らずに記録だけ残します
+  ・既定でバックアップを取ります。--no-backup で省略できますが、戻す手段はそれだけです
+  ・結果はバックアップ先の report.jsonl に 1 ファイル 1 行。固有情報が残ったと判定した
+    ファイルは上書きせず failed として記録します
+  ・Office ファイル内の画像・埋め込みオブジェクト・マクロの中身は確認できません
+
 ■ Excel アドイン
   excel\ フォルダに Excel アドイン一式が入っています。入れ方と使い方は excel\README.txt を
   見てください（excel\jp-pii-sanitizer-excel-setup.exe を実行するのが簡単です）。

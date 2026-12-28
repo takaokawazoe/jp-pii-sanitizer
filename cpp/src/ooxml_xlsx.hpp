@@ -61,13 +61,14 @@ inline std::vector<std::string> read_shared_strings(const std::string& path) {
   return out;
 }
 
-/// workbook.xml の sheet 順（表示順）で worksheets/sheetX.xml のエントリ名を返す。
+/// (シート名, worksheet エントリ名) を workbook 順に返す。XML 文字列版——ZIP を既に
+/// メモリへ展開している呼び出し側（書き戻し）が、ファイルを開き直さずに使える。
 /// openpyxl の worksheets 順＝workbook.xml の <sheet> 順。r:id → rels でファイルを引く。
-inline std::vector<std::string> sheet_entries_in_order(const std::string& path) {
+inline std::vector<std::pair<std::string, std::string>> sheets_from_xml(const std::string& wb,
+                                                                        const std::string& rels) {
   // r:id → target
   std::map<std::string, std::string> rid2target;
   {
-    const std::string rels = zip_read(path, "xl/_rels/workbook.xml.rels");
     pugi::xml_document doc;
     if (doc.load_buffer(rels.data(), rels.size())) {
       for (const auto& r : doc.select_nodes("//*[local-name()='Relationship']")) {
@@ -81,44 +82,12 @@ inline std::vector<std::string> sheet_entries_in_order(const std::string& path) 
       }
     }
   }
-  std::vector<std::string> out;
-  const std::string wb = zip_read(path, "xl/workbook.xml");
-  pugi::xml_document doc;
-  if (doc.load_buffer(wb.data(), wb.size())) {
-    for (const auto& s : doc.select_nodes("//*[local-name()='sheet']")) {
-      // r:id 属性（名前空間つき）。local-name で拾う
-      std::string rid;
-      for (const auto& a : s.node().attributes())
-        if (std::string(a.name()).find(":id") != std::string::npos) rid = a.value();
-      const auto it = rid2target.find(rid);
-      if (it != rid2target.end()) out.push_back(it->second);
-    }
-  }
-  return out;
-}
-
-/// (シート名, worksheet エントリ名) を workbook 順に返す（--sheet の名前解決用）。
-inline std::vector<std::pair<std::string, std::string>> sheets_in_order(const std::string& path) {
-  std::map<std::string, std::string> rid2target;
-  {
-    const std::string rels = zip_read(path, "xl/_rels/workbook.xml.rels");
-    pugi::xml_document doc;
-    if (doc.load_buffer(rels.data(), rels.size())) {
-      for (const auto& r : doc.select_nodes("//*[local-name()='Relationship']")) {
-        const std::string id = r.node().attribute("Id").value();
-        std::string tgt = r.node().attribute("Target").value();
-        if (tgt.rfind("/xl/", 0) == 0) tgt = tgt.substr(1);
-        else if (tgt.rfind("worksheets/", 0) == 0) tgt = "xl/" + tgt;
-        rid2target[id] = tgt;
-      }
-    }
-  }
   std::vector<std::pair<std::string, std::string>> out;
-  const std::string wb = zip_read(path, "xl/workbook.xml");
   pugi::xml_document doc;
   if (doc.load_buffer(wb.data(), wb.size())) {
     for (const auto& s : doc.select_nodes("//*[local-name()='sheet']")) {
       const std::string name = s.node().attribute("name").value();
+      // r:id 属性（名前空間つき）。local-name で拾う
       std::string rid;
       for (const auto& a : s.node().attributes())
         if (std::string(a.name()).find(":id") != std::string::npos) rid = a.value();
@@ -126,6 +95,18 @@ inline std::vector<std::pair<std::string, std::string>> sheets_in_order(const st
       if (it != rid2target.end()) out.emplace_back(name, it->second);
     }
   }
+  return out;
+}
+
+/// (シート名, worksheet エントリ名) を workbook 順に返す（--sheet の名前解決用）。
+inline std::vector<std::pair<std::string, std::string>> sheets_in_order(const std::string& path) {
+  return sheets_from_xml(zip_read(path, "xl/workbook.xml"), zip_read(path, "xl/_rels/workbook.xml.rels"));
+}
+
+/// workbook.xml の sheet 順（表示順）で worksheets/sheetX.xml のエントリ名を返す。
+inline std::vector<std::string> sheet_entries_in_order(const std::string& path) {
+  std::vector<std::string> out;
+  for (const auto& ns : sheets_in_order(path)) out.push_back(ns.second);
   return out;
 }
 

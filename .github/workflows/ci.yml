@@ -123,6 +123,30 @@ jobs:
           ./build/jp-pii-sanitizer-cli restore --mapping /tmp/map.jsonl -i /tmp/masked.txt -o /tmp/restored.txt
           grep -q '山田太郎' /tmp/restored.txt
 
+      - name: In-place rewrite tests + sanitize-tree smoke
+        working-directory: cpp
+        run: |
+          set -euxo pipefail
+          ./build/inplace_tests
+          rm -rf /tmp/tree && mkdir -p /tmp/tree/sub
+          printf '担当: 山田太郎（03-1234-5678）\n' > /tmp/tree/memo.txt
+          printf '氏名,電話,備考\n山田太郎,09012345678,初回\n鈴木一郎,08011112222,再訪\n' > /tmp/tree/sub/list.csv
+          cp ../samples/pii_test.docx /tmp/tree/sub/
+          ./build/jp-pii-sanitizer-cli sanitize-tree /tmp/tree --backup /tmp/tree_bak --report /tmp/tree_report.jsonl --data models
+          cat /tmp/tree_report.jsonl
+          ! grep -q '"status":"failed"' /tmp/tree_report.jsonl
+          grep -q '\[人名1\]' /tmp/tree/memo.txt
+          ! grep -q '山田太郎' /tmp/tree/memo.txt
+          ! grep -q '山田太郎' /tmp/tree/sub/list.csv
+          ! grep -q '09012345678' /tmp/tree/sub/list.csv
+          grep -q '^氏名,電話,備考$' /tmp/tree/sub/list.csv
+          test -f /tmp/tree_bak/memo.txt && grep -q '山田太郎' /tmp/tree_bak/memo.txt
+          # 書き直した docx を従来の抽出器で読み直し、合成データの名前が消えていること
+          ./build/jp-pii-sanitizer-cli detect /tmp/tree/sub/pii_test.docx --data models -o /tmp/after.jsonl
+          ! grep -q '田中健一' /tmp/after.jsonl
+          # 2 回目は resume で全件スキップ
+          ./build/jp-pii-sanitizer-cli sanitize-tree /tmp/tree --backup /tmp/tree_bak --report /tmp/tree_report.jsonl --resume --data models 2>&1 | grep -q 'resumed=3'
+
       - name: CLI smoke (passphrase-protected mapping)
         working-directory: cpp
         run: |
@@ -249,9 +273,10 @@ jobs:
         run: |
           call cpp\winenv.bat || exit /b 1
           cmake -S cpp -B cpp\build -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
-          cmake --build cpp\build --target jp_pii_helper unit_tests phase0_tokenize phase3_tokenize || exit /b 1
+          cmake --build cpp\build --target jp_pii_helper unit_tests phase0_tokenize phase3_tokenize inplace_tests || exit /b 1
 
-      # Linux と同じ 3 本。tokenizer（ゲート・語境界）と utf8 は MSVC でも Python と一致すること
+      # Linux と同じ 3 本＋書き戻し。tokenizer（ゲート・語境界）と utf8 は MSVC でも Python と一致すること。
+      # inplace_tests は cp932 の往復（WideCharToMultiByte 側）をここで確かめる
       - name: core tests
         working-directory: cpp
         shell: cmd
@@ -259,6 +284,7 @@ jobs:
           build\unit_tests.exe || exit /b 1
           build\phase0_tokenize.exe || exit /b 1
           build\phase3_tokenize.exe || exit /b 1
+          build\inplace_tests.exe || exit /b 1
 
       - name: helper (self-test + stdio smoke)
         working-directory: cpp

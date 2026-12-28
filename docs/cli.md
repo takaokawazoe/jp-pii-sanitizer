@@ -11,11 +11,13 @@ implementation details worth knowing before changing it.
 ## English
 
 `jp-pii-sanitizer-cli` is a scriptable interface over the same verified cores as
-the GUI. It exposes three commands:
+the GUI. It exposes four commands:
 
 - `detect <files…>` → candidate PII as JSONL (and a table-column skeleton).
 - `mask <files…>` → sanitized text (+ a mapping when reversible).
 - `restore --mapping … ` → real values back from token text.
+- `sanitize-tree <dir>` → walk a folder and overwrite each file in its own format
+  (see [In-place rewrite](#in-place-rewrite-sanitize-tree)).
 
 ### Design decisions
 
@@ -137,11 +139,66 @@ the GUI. It exposes three commands:
 - **Data-root resolution:** `--data` > `<exe_dir>/models` > `./models`, so the
   CLI inside the portable ZIP finds `models/` next to the exe with no flags.
 
+### In-place rewrite (`sanitize-tree`)
+
+`sanitize-tree <dir>` is for archives: thousands of files that must stay in their
+original format. One process loads the model once, walks the folder recursively,
+and rewrites each file. Design choices, in order of importance:
+
+1. **Never overwrite silently with a half-masked file.** Every rewritten document
+   is re-checked: all XML text nodes and attributes are run through the safety
+   gate. If any mapped value survives, the file is left untouched and reported as
+   `failed` (exit 3). Replacement goes through a temp file + rename, so a crash
+   mid-write leaves the original.
+2. **Backup by default.** Over-detection is accepted, so the backup
+   (`<dir>_backup_<timestamp>`, same relative paths) is the only way to undo. It can
+   be moved (`--backup DIR`) or dropped (`--no-backup`), never forgotten by accident.
+3. **Replace in the XML, not in extracted text.** Word splits one name across
+   several `<w:r>` runs (formatting, spell-check boundaries). We first substitute
+   per text node; if the paragraph's joined text still matches, we collapse that
+   paragraph's runs into the first `<w:t>` and substitute once more. Only paragraphs
+   that still leak lose their intra-paragraph formatting.
+4. **Every XML part, not only the body.** Unlike `detect`/`mask` (body only), the
+   rewrite covers headers, footers, footnotes, comments, notes slides, tracked
+   deletions (`w:delText`), comment/revision authors (attributes), shape names and
+   alt text, document properties (creator / lastModifiedBy / Company) and
+   `mailto:` hyperlink targets. Whole-value fields (author, company) are tokenized
+   as a whole **and** registered as confirmed terms before the pass, because the
+   same string often appears in the body too (`<Company>` leaked into a subject
+   line during testing).
+5. **Spreadsheet columns are typed the same way as the Excel add-in.** Header
+   keywords (氏名/電話/メール/住所/会社/番号…) or detection density pick a kind;
+   cells in such a column are replaced whole and converted to `inlineStr`.
+   Orphaned shared strings are blanked; furigana (`rPh`) of changed strings is
+   dropped; numeric phone cells become strings. Tables with fewer than two data
+   rows get no column kinds (forms).
+6. **Two readings for detection.** NER results vary with context and chunk
+   boundaries, so each Office file is detected twice — once on the paragraph-per-line
+   XML text, once on the classic extractor output — and the union is used.
+7. **PDF is written out, not edited.** Rewriting text inside a PDF is not
+   realistic; the masked text goes to `<name>.pdf.txt` and the PDF moves to the
+   backup. `.msg`/`.eml` are left in place and reported as unsupported.
+8. **Own ZIP writer.** miniz's `mz_zip_writer_add_mem` sets general-purpose bit 3
+   (data descriptor present) even when sizes are known. Excel tolerates it; Word and
+   PowerPoint call the file corrupt. We write local headers + central directory
+   ourselves (raw deflate via tdefl, CRC via miniz).
+
+Verified on the synthetic samples: rewritten docx/xlsx/pptx open in Word, Excel
+and PowerPoint via COM; a second pass over already-sanitized files is a no-op
+apart from token fragments. `cpp/src/inplace_tests.cpp` builds docx/xlsx/pptx
+fixtures in memory and checks split runs, furigana, orphaned shared strings,
+document properties, headers/footers, numeric phone cells and the cp932 round trip.
+
 ### Known limitations
 
-- **`.docx` reads the body only** (`word/document.xml`). Headers, footers, footnotes
-  and comments are not extracted — so they are never sent to the AI, but they are also
-  never reviewed. Do not read a clean result as "the whole file was checked".
+- **`detect`/`mask` read the `.docx` body only** (`word/document.xml`). Headers,
+  footers, footnotes and comments are not extracted — so they are never sent to
+  the AI, but they are also never reviewed. Do not read a clean result as "the
+  whole file was checked". (`sanitize-tree` does rewrite those parts.)
+- **`sanitize-tree` cannot see into images, embedded objects or macros** inside
+  Office files; it warns per file. Scanned PDFs yield no text. Given names that
+  appear alone and buildings in addresses are subject to the model's recall, as
+  with `mask`.
 
 - `.eml` bodies are decoded from UTF-8, ISO-2022-JP, Shift_JIS and EUC-JP only.
   Any other charset is reported as an error rather than silently mangled — an
@@ -161,11 +218,13 @@ cross-platform claim is checked on every push, not just asserted.
 ## 日本語
 
 `jp-pii-sanitizer-cli` は、GUI と同じ検証済みコアをスクリプトから叩くための
-インターフェース。3 つのコマンドを持つ。
+インターフェース。4 つのコマンドを持つ。
 
 - `detect <files…>` → 候補 PII を JSONL 出力（＋表の列雛形）。
 - `mask <files…>` → サニタイズ済みテキスト（可逆時は対応表も）。
 - `restore --mapping …` → トークン入りテキストを実名に戻す。
+- `sanitize-tree <dir>` → フォルダ配下を辿り、元の形式のまま 1 件ずつ上書き
+  （[書き戻し](#書き戻しsanitize-tree) を参照）。
 
 ### 設計判断
 
@@ -261,11 +320,59 @@ cross-platform claim is checked on every push, not just asserted.
 - **データルート解決:** `--data` > `<exe_dir>/models` > `./models`。ポータブル ZIP 内の CLI は
   exe 隣の `models/` をフラグ無しで見つける。
 
+### 書き戻し（`sanitize-tree`）
+
+`sanitize-tree <dir>` はアーカイブ向け。数千件のファイルを元の形式のまま残す用途で、
+1 プロセスがモデルを 1 回読み、フォルダを再帰的に辿って 1 件ずつ書き直す。設計判断を
+重要な順に:
+
+1. **半端にマスクした状態で黙って上書きしない。** 書き直した文書は全 XML パートのテキスト
+   ノードと属性に安全ゲートを掛け直す。対応表の値が残っていればそのファイルは触らず
+   `failed` として記録する（終了コード 3）。置き換えは一時ファイル＋rename なので、
+   書き込み途中で落ちても元が残る。
+2. **既定でバックアップ。** 過検出を許容するので、戻す手段はバックアップ
+   （`<dir>_backup_<日時>`、相対パスはそのまま）だけ。場所は変えられ（`--backup DIR`）、
+   省略もできる（`--no-backup`）が、うっかり忘れることはない。
+3. **抽出テキストではなく XML の中で置換する。** Word は 1 つの名前を書式や校正の境界で
+   複数の `<w:r>` に割る。まずテキストノード単位で置換し、段落の連結テキストにまだ
+   当たりがあれば、その段落だけ run を先頭の `<w:t>` に畳んでもう一度置換する。
+   段落内の部分書式を失うのは、残りが出た段落だけ。
+4. **本文だけでなく全パート。** `detect`／`mask`（本文のみ）と違い、ヘッダー・フッター・
+   脚注・コメント・ノート・変更履歴の削除文（`w:delText`）・コメントや変更履歴の著者
+   （属性）・図形名と代替テキスト・文書プロパティ（creator / lastModifiedBy / Company）・
+   `mailto:` のリンク先まで対象。丸ごと伏せる項目（著者・会社）はトークン化すると同時に、
+   置換パスの**前に**確定語へ登録する。同じ文字列が本文にも出ることが多いため
+   （試験中、`<Company>` の値が件名に残った）。
+5. **表の列種別は Excel アドインと同じ判断。** 見出し語（氏名／電話／メール／住所／会社／
+   番号…）か検出密度で種別を決め、その列のセルは丸ごと置換して `inlineStr` に変える。
+   参照の切れた共有文字列は空にし、変わった文字列のふりがな（`rPh`）は落とし、
+   数値セルの電話番号は文字列にする。データ行が 2 行未満の表は列指定しない（フォーム対策）。
+6. **検知は 2 通りの読み方で。** NER は文脈とチャンク境界で結果が揺れるので、Office
+   ファイルは「XML を段落ごとに 1 行にしたテキスト」と「従来の抽出器のテキスト」の
+   両方に掛け、和集合を使う。
+7. **PDF は書き出し。** PDF 内のテキスト差し替えは現実的でないので、マスク済みテキストを
+   `<名前>.pdf.txt` に書き、PDF はバックアップへ移す。`.msg`／`.eml` はそのまま残し、
+   未対応として記録する。
+8. **ZIP は自前で書く。** miniz の `mz_zip_writer_add_mem` はサイズが分かっていても
+   汎用フラグの bit 3（データ記述子あり）を立てる。Excel は許すが、Word と PowerPoint は
+   「壊れたファイル」と判定する。ローカルヘッダと中央ディレクトリを自前で書く
+   （圧縮は tdefl の生 deflate、CRC は miniz）。
+
+合成サンプルで検証済み: 書き直した docx／xlsx／pptx は Word・Excel・PowerPoint に
+COM 経由で開ける。サニタイズ済みのファイルにもう一度掛けても、トークンの断片以外は
+変わらない。`cpp/src/inplace_tests.cpp` が docx／xlsx／pptx をメモリ上で組み立て、
+分割 run・ふりがな・共有文字列の孤児・文書プロパティ・ヘッダー／フッター・数値セルの
+電話・cp932 の往復を確かめる。
+
 ### 既知の未対応
 
-- **`.docx` は本文だけ**（`word/document.xml`）。ヘッダー・フッター・脚注・コメントは
-  抽出しない。**AI に送られることも無い代わりに、確認もされない。** 結果が綺麗だった
-  ことを「ファイル全体を見た」と読み替えないこと。
+- **`detect`／`mask` の `.docx` は本文だけ**（`word/document.xml`）。ヘッダー・フッター・
+  脚注・コメントは抽出しない。**AI に送られることも無い代わりに、確認もされない。**
+  結果が綺麗だったことを「ファイル全体を見た」と読み替えないこと。
+  （`sanitize-tree` はこれらのパートも書き直す。）
+- **`sanitize-tree` は Office ファイル内の画像・埋め込みオブジェクト・マクロの中身を
+  見られない**（ファイルごとに警告する）。スキャン PDF からはテキストが取れない。
+  単独で出る下の名前や住所の建物名はモデルの再現率次第で、`mask` と同じ。
 
 - `.eml` の本文は UTF-8 / ISO-2022-JP / Shift_JIS / EUC-JP のみ復号する。それ以外の
   charset は黙って化けさせず**エラーとして報告する**——読めなかった本文が

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -86,6 +87,25 @@ inline std::vector<std::pair<std::size_t, std::size_t>> keep_word_boundary(
   for (const auto& h : hits)
     if (at_word_boundary(text, h.first, h.second)) out.push_back(h);
   return out;
+}
+
+/// 列指定（表の列を丸ごと伏せる）の値のうち、**他のセルへ波及させてはいけない弱い値**か。
+///
+/// 1 文字（「林」「東」）と 5 桁未満の数字だけの値（「1」「0042」）は、本文の他の場所で
+/// 当たっても別物である可能性が高い（「林業」、日付や数量の中の数字）。こういう値は
+/// 自分のセルでだけ伏せ、他のセルへの波及も安全ゲートの総当たりもしない。
+/// Excel アドインのヘルパーと sanitize-tree（書き戻し）が同じ判断を使う。
+inline bool is_weak_column_value(const std::string& v) {
+  std::size_t chars = 0;
+  bool digits_only = true;
+  for (std::size_t i = 0; i < v.size();) {
+    std::size_t n;
+    const char32_t cp = utf8::decode_cp(v, i, &n);
+    i += n;
+    ++chars;
+    if (!((cp >= '0' && cp <= '9') || (cp >= 0xFF10 && cp <= 0xFF19))) digits_only = false;
+  }
+  return chars <= 1 || (digits_only && chars < 5);
 }
 
 /// 文字列に語構成文字が 1 つも無いか（「-」「―」「N/A」の / だけ、など）。
@@ -218,7 +238,7 @@ class Tokenizer {
         if (t.entity_type != "PERSON") continue;
         const auto ait = aliases.find(t.text);
         const std::string canonical = (ait != aliases.end()) ? ait->second : t.text;
-        for (const auto& r : linkable_readings(*sd, t.text)) {
+        for (const auto& r : cached_readings(*sd, t.text)) {
           confirmed.push_back({r, "PERSON"});
           aliases[r] = canonical;  // 読み → 漢字名（同一トークン）
         }
@@ -246,7 +266,7 @@ class Tokenizer {
       if (term.text.empty()) continue;
       std::vector<std::pair<std::size_t, std::size_t>> hits;
       if (utf8::char_len(core) >= WS_MATCH_MIN_CHARS) {
-        re::Regex pat(ws_insensitive_pattern(term.text));
+        const re::Regex& pat = cached_pattern(term.text);
         for (const auto& m : pat.finditer(text)) hits.emplace_back(m.begin, m.end);
       } else {
         std::size_t pos = 0, p;
@@ -281,6 +301,25 @@ class Tokenizer {
   }
 
  private:
+  /// 確定語ごとの空白無視パターンをコンパイル結果ごと持つ。
+  ///
+  /// tokenize は呼ばれるたびに全確定語の正規表現を組み直していた。1 文書 1 回なら気にならないが、
+  /// 書き戻し（sanitize-tree）は XML のテキストノードやセルごとに呼ぶので、数千回 × 数百語の
+  /// コンパイルが支配的になる。入力が同じなら結果は同じなので、キャッシュしても挙動は変わらない。
+  const re::Regex& cached_pattern(const std::string& term) {
+    auto it = pattern_cache_.find(term);
+    if (it == pattern_cache_.end())
+      it = pattern_cache_.emplace(term, std::make_shared<re::Regex>(ws_insensitive_pattern(term))).first;
+    return *it->second;
+  }
+
+  /// linkable_readings も同じ理由でキャッシュする（Sudachi 解析が語ごとに 2 回走る）。
+  const std::vector<std::string>& cached_readings(sudachi::Analyzer& sd, const std::string& name) {
+    auto it = readings_cache_.find(name);
+    if (it == readings_cache_.end()) it = readings_cache_.emplace(name, linkable_readings(sd, name)).first;
+    return it->second;
+  }
+
   std::string placeholder(const std::string& kind, int n) const {
     if (reversible_) return "{{" + kind + "_" + std::to_string(n) + "}}";
     const auto it = LABEL_JA.find(kind);
@@ -371,6 +410,8 @@ class Tokenizer {
   std::map<std::string, int> counter_;
   std::map<std::string, std::string> mapping_;
   std::vector<std::pair<std::string, std::string>> order_;  // 挿入順
+  std::map<std::string, std::shared_ptr<re::Regex>> pattern_cache_;      // 確定語 → 空白無視パターン
+  std::map<std::string, std::vector<std::string>> readings_cache_;       // 漢字氏名 → 名寄せに使う読み
   // パターンは Python 側と同一（phase2_regex で 240/240 実測）。
   re::Regex email_{R"([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})"};
   re::Regex phone_{numpat::PHONE};
